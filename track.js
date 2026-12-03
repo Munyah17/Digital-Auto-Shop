@@ -20,6 +20,7 @@ const LABELS = {
   completed: "Completed",
   payout_released: "Seller paid out",
   cancelled: "Cancelled",
+  refunded: "Refunded",
   created: "Order placed",
 };
 
@@ -59,8 +60,8 @@ function render(o, out) {
       </div>`;
   }).join("");
 
-  const cancelledHtml = o.status === "cancelled"
-    ? `<div class="t-step current"><div class="t-dot" style="background:#fee2e2;color:#b91c1c">✕</div><div><div class="t-label">Order cancelled</div></div></div>`
+  const cancelledHtml = o.status === "cancelled" || o.status === "refunded"
+    ? `<div class="t-step current"><div class="t-dot" style="background:#fee2e2;color:#b91c1c">✕</div><div><div class="t-label">${LABELS[o.status]}</div></div></div>`
     : "";
 
   const pickupHtml = o.pickupCode

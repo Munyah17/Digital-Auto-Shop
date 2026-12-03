@@ -3,11 +3,12 @@ const fs = require("fs");
 const path = require("path");
 
 const root = __dirname;
-const API_PORT = 3000;
+const API_PORT = Number(process.env.API_PORT || 3000);
+const WEB_PORT = Number(process.env.PORT || 8080);
 const types = {
-  ".html": "text/html",
-  ".css": "text/css",
-  ".js": "text/javascript",
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".svg": "image/svg+xml",
@@ -44,4 +45,4 @@ http.createServer((req, res) => {
     });
     res.end(data);
   });
-}).listen(8080, () => console.log("Serving site + /api proxy on http://localhost:8080"));
+}).listen(WEB_PORT, () => console.log(`Serving site + /api proxy on http://localhost:${WEB_PORT}`));

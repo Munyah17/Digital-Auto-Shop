@@ -1,5 +1,5 @@
 /*
- * Digital Auto Shop — Multi-Vendor Backend API
+ * Visio Tech — Multi-Vendor Backend API
  * Dependency-free Node.js server. Data persisted to data/store.json.
  * Run: node backend/server.js  (port 3000)
  */
@@ -23,7 +23,7 @@ const crypto = require("crypto");
 const mail = require("./mail");
 const crawler = require("./crawler");
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.join(__dirname, "data");
 const STORE_FILE = path.join(DATA_DIR, "store.json");
 
@@ -52,9 +52,6 @@ const BANK_DETAILS = {
 
 const AUTH = {
   secret: process.env.AUTH_SECRET || "digital-auto-shop-dev-secret",
-  adminUser: process.env.ADMIN_USER || "admin",
-  adminPass: process.env.ADMIN_PASS || "admin123",
-  vendorPass: process.env.VENDOR_PASS || "vendor123",
 };
 
 let db = { vendors: [], products: [], orders: [], settings: { commissionPct: COMMISSION_PCT } };
@@ -63,9 +60,26 @@ function load() {
   try {
     if (fs.existsSync(STORE_FILE)) db = JSON.parse(fs.readFileSync(STORE_FILE, "utf8"));
   } catch (e) { console.error("store load failed:", e.message); }
+  if (!db.settings) db.settings = {};
+  if (!db.settings.commissionPct) db.settings.commissionPct = COMMISSION_PCT;
   if (!db.plugins) db.plugins = {};
+  if (db.plugins.crawler) delete db.plugins.crawler; // legacy duplicate state key
   if (!db.plugins["takealot-crawler"]) {
     db.plugins["takealot-crawler"] = { settings: crawler.DEFAULT_SETTINGS, state: crawler.freshState() };
+  }
+  if (!Array.isArray(db.adminUsers) || !db.adminUsers.length) {
+    const initial = process.env.ADMIN_PASS || crypto.randomBytes(9).toString("base64url");
+    const admin = {
+      id: uid("adm"),
+      username: String(process.env.ADMIN_USER || "admin").trim().toLowerCase(),
+      passwordHash: hashPassword(initial),
+      createdAt: now(),
+    };
+    db.adminUsers = [admin];
+    if (!process.env.ADMIN_PASS) {
+      console.log(`Generated admin password for "${admin.username}": ${initial}  (set ADMIN_PASS to choose your own)`);
+    }
+    save();
   }
 }
 function save() {
@@ -87,7 +101,11 @@ function checkPassword(password, stored) {
   return crypto.timingSafeEqual(Buffer.from(check, "hex"), Buffer.from(hash, "hex"));
 }
 function publicCustomer(c) {
-  return { id: c.id, name: c.name, email: c.email, phone: c.phone, createdAt: c.createdAt };
+  return { id: c.id, name: c.name, email: c.email, phone: c.phone, createdAt: c.createdAt, notes: c.notes || "", tags: c.tags || "" };
+}
+function publicVendor(v) {
+  const { passwordHash, ...rest } = v;
+  return rest;
 }
 function publicOrder(o) {
   const copy = { ...o };
@@ -270,6 +288,8 @@ function requireAuth(req, res, role) {
 function requireVendor(req, res, vendorId) {
   const p = requireAuth(req, res, "vendor");
   if (!p) return null;
+  const v = db.vendors.find((x) => x.id === p.vendorId);
+  if (v && v.suspended) { send(res, 403, { error: "Vendor account suspended" }); return null; }
   if (vendorId && p.vendorId !== vendorId) { send(res, 403, { error: "Forbidden" }); return null; }
   return p;
 }
@@ -292,12 +312,31 @@ const DELIVERY_RATES = {
 
 function deliveryFee({ zone = "harare-suburbs", km = 5, bulky = false, fragile = false, heavy = false, orderTotal = 0 }) {
   const z = DELIVERY_RATES.zones[zone] || DELIVERY_RATES.zones["harare-suburbs"];
+  const freeAbove = db.settings.freeDeliveryAbove ?? DELIVERY_RATES.freeAbove;
   let fee = z.base + z.perKm * Math.max(1, km);
   if (bulky) fee += DELIVERY_RATES.surcharges.bulky;
   if (fragile) fee += DELIVERY_RATES.surcharges.fragile;
   if (heavy) fee += DELIVERY_RATES.surcharges.heavy;
-  if (orderTotal >= DELIVERY_RATES.freeAbove) fee = 0;
-  return { fee: Math.round(fee * 100) / 100, zone, freeDeliveryApplied: orderTotal >= DELIVERY_RATES.freeAbove };
+  if (orderTotal >= freeAbove) fee = 0;
+  return { fee: Math.round(fee * 100) / 100, zone, freeDeliveryApplied: orderTotal >= freeAbove };
+}
+
+function payoutSummary(vid) {
+  const vendorOrders = db.orders.filter((o) =>
+    o.status === "payout_released" && o.lines.some((l) => l.vendorId === vid)
+  );
+  const gross = vendorOrders.reduce((s, o) => s + o.lines.filter((l) => l.vendorId === vid).reduce((a, l) => a + l.lineTotal, 0), 0);
+  const commission = vendorOrders.reduce((s, o) => {
+    const share = o.lines.filter((l) => l.vendorId === vid).reduce((a, l) => a + l.lineTotal, 0) / o.subtotal;
+    return s + o.commission * share;
+  }, 0);
+  return {
+    vendorId: vid,
+    ordersCount: vendorOrders.length,
+    gross: Math.round(gross * 100) / 100,
+    commissionDeducted: Math.round(commission * 100) / 100,
+    netPayable: Math.round((gross - commission) * 100) / 100,
+  };
 }
 
 /* ---------------- Order state machine ----------------
@@ -411,6 +450,7 @@ async function createOrder(req, res) {
   save();
   send(res, 201, trackingOrder(order));
   queueOrderMail(order, "New order");
+  maybeLowStockAlert();
 }
 
 function transitionOrder(b, res, id) {
@@ -420,13 +460,14 @@ function transitionOrder(b, res, id) {
   const flow = {
     pending_payment: ["paid_escrow", "cancelled"],
     awaiting_pickup_payment: ["pickup_confirmed", "cancelled"],
-    paid_escrow: ["dispatched", "cancelled"],
-    pickup_confirmed: ["completed"],
-    dispatched: ["delivered"],
-    delivered: ["completed"],
-    completed: ["payout_released"],
+    paid_escrow: ["dispatched", "cancelled", "refunded"],
+    pickup_confirmed: ["completed", "refunded"],
+    dispatched: ["delivered", "refunded"],
+    delivered: ["completed", "refunded"],
+    completed: ["payout_released", "refunded"],
     payout_released: [],
     cancelled: [],
+    refunded: [],
   };
   if (!flow[order.status] || !flow[order.status].includes(to)) {
     return send(res, 409, { error: `Cannot move ${order.status} → ${to}` });
@@ -435,7 +476,7 @@ function transitionOrder(b, res, id) {
   if (to === "pickup_confirmed" && actor !== "admin" && b.pickupCode !== order.pickupCode) {
     return send(res, 403, { error: "Valid pickup code required (issued to buyer at checkout)" });
   }
-  if (to === "cancelled") {
+  if (to === "cancelled" || to === "refunded") {
     for (const line of order.lines || []) {
       const p = db.products.find((x) => x.id === line.productId);
       if (p) p.stock += line.qty;
@@ -444,6 +485,7 @@ function transitionOrder(b, res, id) {
   order.status = to;
   order.events.push({ at: now(), status: to, actor: actor || "system" });
   if (to === "payout_released") order.payoutReleasedAt = now();
+  if (to === "refunded") { order.refundedAt = now(); order.refundAmount = order.total; }
   save();
   send(res, 200, publicOrder(order));
   queueOrderMail(order, statusLabel(to));
@@ -457,16 +499,21 @@ const routes = [
   route(/^\/api\/auth\/login$/, "POST", async (req, res) => {
     const b = await body(req);
     if (b.role === "admin") {
-      if (b.username === AUTH.adminUser && b.password === AUTH.adminPass) {
-        return send(res, 200, { ok: true, role: "admin", user: b.username, token: signToken({ role: "admin", sub: b.username }) });
+      const username = String(b.username || "").trim().toLowerCase();
+      const admin = (db.adminUsers || []).find((a) => a.username === username);
+      if (admin && checkPassword(b.password || "", admin.passwordHash)) {
+        return send(res, 200, { ok: true, role: "admin", user: admin.username, token: signToken({ role: "admin", sub: admin.id }) });
       }
       return send(res, 401, { error: "Invalid admin credentials" });
     }
     if (b.role === "vendor") {
-      const v = db.vendors.find((x) => x.id === b.vendorId);
-      if (!v) return send(res, 404, { error: "Vendor not found" });
-      if (b.password !== AUTH.vendorPass) return send(res, 401, { error: "Invalid vendor password" });
-      return send(res, 200, { ok: true, role: "vendor", vendorId: v.id, vendor: v, token: signToken({ role: "vendor", vendorId: v.id }) });
+      const username = String(b.username || "").trim().toLowerCase();
+      const v = db.vendors.find((x) => x.username === username);
+      if (!v || !v.passwordHash || !checkPassword(b.password || "", v.passwordHash)) {
+        return send(res, 401, { error: "Invalid vendor credentials" });
+      }
+      if (v.suspended) return send(res, 403, { error: "Vendor account suspended" });
+      return send(res, 200, { ok: true, role: "vendor", vendorId: v.id, vendor: publicVendor(v), token: signToken({ role: "vendor", vendorId: v.id }) });
     }
     if (b.role === "customer") {
       const email = String(b.email || "").trim().toLowerCase();
@@ -530,6 +577,26 @@ const routes = [
     if (!requireAuth(req, res, "admin")) return;
     send(res, 200, (db.customers || []).map(publicCustomer));
   }),
+  route(/^\/api\/admin\/vendors\/([^/]+)\/password$/, "POST", async (req, res, m) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const v = db.vendors.find((x) => x.id === m[1]);
+    if (!v) return send(res, 404, { error: "Vendor not found" });
+    const b = await body(req);
+    const username = String(b.username || "").trim().toLowerCase();
+    const password = String(b.password || "");
+    if (username) {
+      if (!/^[a-z0-9_.-]{3,30}$/.test(username)) return send(res, 400, { error: "Username must be 3-30 chars: letters, numbers, . _ -" });
+      if (db.vendors.some((x) => x.id !== v.id && x.username === username)) return send(res, 409, { error: "That username is taken" });
+      v.username = username;
+    }
+    if (!password && !v.passwordHash) return send(res, 400, { error: "Password is required" });
+    if (password) {
+      if (password.length < 6) return send(res, 400, { error: "Password must be at least 6 characters" });
+      v.passwordHash = hashPassword(password);
+    }
+    save();
+    send(res, 200, { ok: true });
+  }),
   route(/^\/api\/admin\/orders\/([^/]+)\/pop$/, "GET", (req, res, m) => {
     if (!requireAuth(req, res, "admin")) return;
     const order = (db.orders || []).find((o) => o.id === m[1]);
@@ -540,14 +607,179 @@ const routes = [
     sendFile(res, file, path.basename(file));
   }),
 
+  /* ---- Admin: vendors, products, payouts, settings ---- */
+  route(/^\/api\/admin\/vendors$/, "GET", (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    send(res, 200, db.vendors.map((v) => ({
+      ...publicVendor(v),
+      productCount: db.products.filter((p) => p.vendorId === v.id && p.active !== false).length,
+      orderCount: db.orders.filter((o) => (o.lines || []).some((l) => l.vendorId === v.id)).length,
+    })));
+  }),
+  route(/^\/api\/admin\/vendors\/([^/]+)$/, "PATCH", async (req, res, m) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const v = db.vendors.find((x) => x.id === m[1]);
+    if (!v) return send(res, 404, { error: "Vendor not found" });
+    const b = await body(req);
+    if (b.kycStatus !== undefined) {
+      if (!["pending", "verified", "rejected"].includes(b.kycStatus)) return send(res, 400, { error: "Invalid KYC status" });
+      v.kycStatus = b.kycStatus;
+    }
+    if (b.suspended !== undefined) v.suspended = !!b.suspended;
+    save();
+    send(res, 200, publicVendor(v));
+  }),
+  route(/^\/api\/admin\/products$/, "GET", (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    send(res, 200, db.products.map((p) => ({
+      ...p,
+      vendorName: (db.vendors.find((v) => v.id === p.vendorId) || {}).name || "",
+    })));
+  }),
+  route(/^\/api\/admin\/products\/([^/]+)$/, "PATCH", async (req, res, m) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const p = db.products.find((x) => x.id === m[1]);
+    if (!p) return send(res, 404, { error: "Product not found" });
+    const b = await body(req);
+    if (b.vendorId !== undefined && !db.vendors.some((v) => v.id === b.vendorId)) {
+      return send(res, 400, { error: "Unknown vendor" });
+    }
+    for (const k of ["name", "category", "price", "stock", "active", "vendorId", "image", "description"]) {
+      if (b[k] !== undefined) p[k] = b[k];
+    }
+    save();
+    send(res, 200, p);
+  }),
+  route(/^\/api\/admin\/products$/, "POST", async (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const b = await body(req);
+    const name = String(b.name || "").trim();
+    const price = Number(b.price);
+    const vendorId = String(b.vendorId || "");
+    if (!name) return send(res, 400, { error: "Name is required" });
+    if (!isFinite(price) || price <= 0) return send(res, 400, { error: "A valid price is required" });
+    if (!db.vendors.some((v) => v.id === vendorId)) return send(res, 400, { error: "Unknown vendor" });
+    const p = {
+      id: uid("prd"),
+      vendorId,
+      name: name.slice(0, 160),
+      price,
+      category: String(b.category || "general"),
+      stock: Math.max(0, Number(b.stock) || 0),
+      active: b.active !== false,
+      createdAt: now(),
+      rating: 0,
+      reviews: 0,
+      image: String(b.image || ""),
+      description: String(b.description || "").slice(0, 500),
+    };
+    db.products.push(p);
+    save();
+    send(res, 201, p);
+  }),
+  route(/^\/api\/admin\/payouts$/, "GET", (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    send(res, 200, db.vendors.map((v) => ({ ...publicVendor(v), ...payoutSummary(v.id) })));
+  }),
+  route(/^\/api\/admin\/settings$/, "GET", (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    send(res, 200, db.settings);
+  }),
+  route(/^\/api\/admin\/settings$/, "PUT", async (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const b = await body(req);
+    const s = db.settings;
+    if (b.commissionPct !== undefined) {
+      const pct = Number(b.commissionPct);
+      if (!isFinite(pct) || pct < 0 || pct > 50) return send(res, 400, { error: "Commission must be 0-50%" });
+      s.commissionPct = pct;
+    }
+    if (b.freeDeliveryAbove === null) {
+      s.freeDeliveryAbove = Number.POSITIVE_INFINITY;
+    } else if (b.freeDeliveryAbove !== undefined) {
+      const v = Number(b.freeDeliveryAbove);
+      s.freeDeliveryAbove = isFinite(v) && v >= 0 ? v : Number.POSITIVE_INFINITY;
+    }
+    if (b.orderEmailFooter !== undefined) {
+      s.orderEmailFooter = String(b.orderEmailFooter || "").slice(0, 1000);
+    }
+    save();
+    send(res, 200, s);
+  }),
+  route(/^\/api\/admin\/customers\/([^/]+)\/orders$/, "GET", (req, res, m) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const c = (db.customers || []).find((x) => x.id === m[1]);
+    if (!c) return send(res, 404, { error: "Customer not found" });
+    const email = String(c.email || "").toLowerCase();
+    const phone = String(c.phone || "").replace(/\s+/g, "");
+    const list = (db.orders || []).filter((o) => {
+      if (o.customerId === c.id) return true;
+      if (o.email && String(o.email).toLowerCase() === email) return true;
+      const op = String(o.buyer && o.buyer.phone || "").replace(/\s+/g, "");
+      return phone && op && op === phone;
+    }).map(publicOrder);
+    send(res, 200, list);
+  }),
+  route(/^\/api\/admin\/customers\/([^/]+)$/, "PATCH", async (req, res, m) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const c = (db.customers || []).find((x) => x.id === m[1]);
+    if (!c) return send(res, 404, { error: "Customer not found" });
+    const b = await body(req);
+    if (b.notes !== undefined) c.notes = String(b.notes || "").slice(0, 2000);
+    if (b.tags !== undefined) c.tags = String(b.tags || "").slice(0, 200);
+    save();
+    send(res, 200, publicCustomer(c));
+  }),
+  route(/^\/api\/admin\/payouts\/release$/, "POST", async (req, res) => {
+    if (!requireAuth(req, res, "admin")) return;
+    const b = await body(req);
+    const vendorId = b.vendorId || null;
+    const force = !!b.force;
+    const eligible = ["delivered", "pickup_confirmed", "completed"];
+    const holdMs = PAYOUT_HOLD_DAYS * 24 * 60 * 60 * 1000;
+    let released = 0, skipped = 0;
+    for (const o of db.orders) {
+      if (!eligible.includes(o.status)) continue;
+      if (vendorId && !(o.lines || []).some((l) => l.vendorId === vendorId)) continue;
+      const last = (o.events || []).slice(-1)[0];
+      const ref = last ? new Date(last.at).getTime() : new Date(o.createdAt).getTime();
+      if (!force && Number.isFinite(ref) && Date.now() - ref < holdMs) { skipped++; continue; }
+      o.status = "payout_released";
+      o.payoutReleasedAt = now();
+      o.events.push({ at: now(), status: "payout_released", actor: "admin" });
+      released++;
+    }
+    save();
+    send(res, 200, { ok: true, released, skipped });
+  }),
+
   // Vendors
-  route(/^\/api\/vendors$/, "GET", (req, res) => send(res, 200, db.vendors)),
+  route(/^\/api\/vendors$/, "GET", (req, res) => send(res, 200, db.vendors.map(publicVendor))),
   route(/^\/api\/vendors$/, "POST", async (req, res) => {
     const b = await body(req);
-    if (!b.name || !b.phone) return send(res, 400, { error: "name and phone required" });
-    const v = { id: uid("ven"), kycStatus: "pending", payoutMethod: "ecocash", createdAt: now(), ...b };
+    const name = String(b.name || "").trim();
+    const phone = String(b.phone || "").trim();
+    const username = String(b.username || "").trim().toLowerCase();
+    const password = String(b.password || "");
+    if (!name || !phone || !username || !password) {
+      return send(res, 400, { error: "Shop name, phone, username and password are required" });
+    }
+    if (!/^[a-z0-9_.-]{3,30}$/.test(username)) {
+      return send(res, 400, { error: "Username must be 3-30 chars: letters, numbers, . _ -" });
+    }
+    if (password.length < 6) return send(res, 400, { error: "Password must be at least 6 characters" });
+    if (db.vendors.some((v) => v.username === username)) return send(res, 409, { error: "That username is taken" });
+    const v = {
+      id: uid("ven"), name, phone, username,
+      passwordHash: hashPassword(password),
+      location: String(b.location || "").trim(),
+      categories: Array.isArray(b.categories) ? b.categories : [],
+      payoutMethod: "ecocash",
+      kycStatus: "pending",
+      createdAt: now(),
+    };
     db.vendors.push(v); save();
-    send(res, 201, v);
+    send(res, 201, publicVendor(v));
   }),
 
   // Products (public catalogue + vendor inventory)
@@ -639,22 +871,7 @@ const routes = [
   // Vendor payouts (commission already deducted at order level)
   route(/^\/api\/vendors\/([^/]+)\/payouts$/, "GET", (req, res, m) => {
     if (!requireVendor(req, res, m[1])) return;
-    const vid = m[1];
-    const vendorOrders = db.orders.filter((o) =>
-      o.status === "payout_released" && o.lines.some((l) => l.vendorId === vid)
-    );
-    const gross = vendorOrders.reduce((s, o) => s + o.lines.filter((l) => l.vendorId === vid).reduce((a, l) => a + l.lineTotal, 0), 0);
-    const commission = vendorOrders.reduce((s, o) => {
-      const share = o.lines.filter((l) => l.vendorId === vid).reduce((a, l) => a + l.lineTotal, 0) / o.subtotal;
-      return s + o.commission * share;
-    }, 0);
-    send(res, 200, {
-      vendorId: vid,
-      ordersCount: vendorOrders.length,
-      gross: Math.round(gross * 100) / 100,
-      commissionDeducted: Math.round(commission * 100) / 100,
-      netPayable: Math.round((gross - commission) * 100) / 100,
-    });
+    send(res, 200, payoutSummary(m[1]));
   }),
 
   // Bank transfer details (shown to buyer; PoP emailed/WhatsApp'd to us)
@@ -664,7 +881,7 @@ const routes = [
   route(/^\/api\/paynow\/initiate$/, "POST", async (req, res) => {
     if (!paynowConfigured()) return send(res, 503, { error: "Paynow is not configured on the server" });
     const b = await body(req);
-    const { amount, reference, description = "Digital Auto Shop order" } = b;
+    const { amount, reference, description = "Visio Tech order" } = b;
     if (!amount || !reference) return send(res, 400, { error: "amount and reference required" });
     const order = db.orders.find((o) => o.id === reference);
     if (!order) return send(res, 404, { error: "Order not found" });
@@ -778,6 +995,7 @@ const routes = [
     db.orders.push(order);
     save();
     send(res, 201, order);
+    maybeLowStockAlert();
   }),
 
   // Admin: slides (mirrors localStorage for production)
@@ -817,7 +1035,7 @@ const routes = [
         replyTo: email,
         subject: "New website message from " + name,
         text: [
-          "A message arrived from the Digital Auto Shop website.",
+          "A message arrived from the Visio Tech website.",
           "",
           "Name: " + name,
           "Email: " + (email || "—"),
@@ -830,11 +1048,11 @@ const routes = [
       if (email) {
         mail.send({
           to: email,
-          subject: "We received your message — Digital Auto Shop",
+          subject: "We received your message — Visio Tech",
           text: [
             "Hello " + name + ",",
             "",
-            "Thanks for contacting Digital Auto Shop. We have your message and will reply shortly.",
+            "Thanks for contacting Visio Tech. We have your message and will reply shortly.",
             "",
             "24 Midlothian Avenue, Eastlea, Harare",
             "+263 77 390 9307",
@@ -890,7 +1108,7 @@ const routes = [
     if (plugin.state && plugin.state.running) return send(res, 409, { error: "Crawl already running" });
     if (m[1] === "takealot-crawler") {
       // run async — respond immediately, progress via /status
-      crawler.runCrawler(db, plugin.settings, { uid, now, save })
+      crawler.runCrawler(db, plugin, { uid, now, save })
         .catch((e) => { plugin.state.errors.push("Fatal: " + e.message); plugin.state.running = false; save(); });
       send(res, 202, { ok: true, started: true });
       return;
@@ -916,6 +1134,7 @@ const STATUS_LABELS = {
   completed: "Completed",
   payout_released: "Payout released",
   cancelled: "Cancelled",
+  refunded: "Refunded",
 };
 
 function statusLabel(status) {
@@ -938,8 +1157,32 @@ function orderMailText(order, headline, forCustomer) {
   if (order.deliveryAddress) rows.push("Address: " + order.deliveryAddress);
   if (!forCustomer && order.transactionRef) rows.push("Transaction reference: " + order.transactionRef);
   if (order.pickupCode) rows.push("Pickup code: " + order.pickupCode);
-  rows.push("", ...lines, "", "Total: $" + order.total, "", "Digital Auto Shop", "24 Midlothian Avenue, Eastlea, Harare", "+263 77 390 9307");
+  const footer = db.settings && db.settings.orderEmailFooter ? db.settings.orderEmailFooter : "";
+  rows.push("", ...lines, "", "Total: $" + order.total, footer ? "\n" + footer : "", "", "Visio Tech", "24 Midlothian Avenue, Eastlea, Harare", "+263 77 390 9307");
   return rows.join("\n");
+}
+
+function maybeLowStockAlert() {
+  if (!mail.configured()) return;
+  const shop = mail.shopAddress();
+  if (!shop) return;
+  const last = db.settings.lastLowStockAlert ? new Date(db.settings.lastLowStockAlert).getTime() : 0;
+  if (Date.now() - last < 20 * 3600 * 1000) return;
+  const low = db.products.filter((p) => p.active !== false && Number(p.stock) <= 5);
+  if (!low.length) return;
+  db.settings.lastLowStockAlert = now();
+  save();
+  mail.send({
+    to: shop,
+    subject: "Low stock alert — " + low.length + " product(s) at or below 5 units",
+    text: [
+      "The following products are running low:",
+      "",
+      ...low.slice(0, 60).map((p) => "- " + p.name + " — stock " + p.stock + (p.vendorId ? " (vendor " + p.vendorId + ")" : "")),
+      "",
+      "Visio Tech",
+    ].join("\n"),
+  }).catch((e) => console.error("low stock mail:", mail.redact(e.message)));
 }
 
 function queueOrderMail(order, headline) {
@@ -956,7 +1199,7 @@ function queueOrderMail(order, headline) {
   if (order.email && mail.isEmail(order.email)) {
     mail.send({
       to: order.email,
-      subject: headline + " — Digital Auto Shop",
+      subject: headline + " — Visio Tech",
       text: orderMailText(order, headline, true),
     }).catch((e) => console.error("customer mail:", mail.redact(e.message)));
   }

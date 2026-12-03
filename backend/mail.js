@@ -143,7 +143,7 @@ async function send({ to, subject, text, replyTo }) {
   const headers = [
     "From: " + headerValue(from),
     "To: " + recipients.join(", "),
-    "Subject: " + headerValue(subject || "Digital Auto Shop"),
+    "Subject: " + headerValue(subject || "Visio Tech"),
     "Date: " + new Date().toUTCString(),
     "Message-ID: <" + Date.now().toString(36) + Math.random().toString(36).slice(2) + "@globalspaceweb.co.zw>",
     "MIME-Version: 1.0",

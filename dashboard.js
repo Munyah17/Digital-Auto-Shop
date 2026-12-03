@@ -34,7 +34,7 @@ function statusPill(status) {
 function orderRow(o, { compact = false } = {}) {
   const when = o.createdAt ? new Date(o.createdAt).toLocaleDateString() : "—";
   const items = (o.lines || []).map((l) => `${l.qty}× ${esc(l.name)}`).join(", ") || "—";
-  const track = `<a class="m-btn m-btn--ghost btn-sm" href="track.html">Track</a>`;
+  const track = `<a class="m-btn m-btn--ghost btn-sm" href="track.html?order=${encodeURIComponent(o.id)}">Track</a>`;
   if (compact) {
     return `<tr><td><code>${esc(o.id)}</code></td><td>${esc(when)}</td><td class="num">${fmt(o.total)}</td><td>${statusPill(o.status)}</td><td>${track}</td></tr>`;
   }

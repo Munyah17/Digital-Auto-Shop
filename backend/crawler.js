@@ -4,6 +4,10 @@
  * applies markup, maps categories, and imports into the shop catalogue.
  */
 
+const { execFile } = require("child_process");
+
+const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
 const DEFAULT_SETTINGS = {
   enabled: true,
   targetVendorId: "",            // vendor that owns imported products
@@ -27,8 +31,10 @@ const DEFAULT_SETTINGS = {
     "laptops": "laptops",
     "home": "general",
     "home & living": "general",
+    "home and living": "general",
     "automotive": "parts",
     "vehicle": "parts",
+    "auto": "parts",
   },
   defaultCategory: "general",
   maxProducts: 50,               // cap per run
@@ -167,15 +173,48 @@ function convertPrice(zarPrice, settings) {
 
 /* ---------- Crawler ---------- */
 
+/* Cloudflare bot protection blocks Node's TLS fingerprint (HTTP 403) but
+ * allows curl. Prefer curl when available; fall back to fetch. */
+function curlFetch(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const bin = process.platform === "win32" ? "curl.exe" : "curl";
+    execFile(bin, [
+      "-sS", "-L", "--compressed",
+      "--max-time", String(Math.ceil(timeoutMs / 1000)),
+      "-A", BROWSER_UA,
+      "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "-H", "Accept-Language: en-US,en;q=0.9",
+      "-w", "\n%{http_code}",
+      url,
+    ], { maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
+      if (err) return reject(err);
+      const idx = stdout.lastIndexOf("\n");
+      const code = parseInt(stdout.slice(idx + 1), 10);
+      const body = stdout.slice(0, idx);
+      if (!code || code < 200 || code >= 400) return reject(new Error(`HTTP ${code || "?"}`));
+      resolve(body);
+    });
+  });
+}
+
 async function fetchPage(url, delayMs) {
   if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+  try {
+    return await curlFetch(url, 25000);
+  } catch (e) {
+    if (e.code === "ENOENT") return fetchPageFetch(url);
+    throw e;
+  }
+}
+
+async function fetchPageFetch(url) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
         "sec-ch-ua": '"Chromium";v="124", "Google Chrome";v="124", "Not-A.Brand";v="99"',
@@ -196,15 +235,74 @@ async function fetchPage(url, delayMs) {
   }
 }
 
-/**
- * Run a crawl. db = store object, settings = plugin settings, helpers = {uid, now, save}.
- * Mutates db.plugins.crawler.state for progress; returns final state.
+/* ---------- Takealot JSON API ----------
+ * The HTML pages sit behind a Cloudflare managed challenge, but the
+ * JSON API the site itself uses (api.takealot.com) is open.
  */
-async function runCrawler(db, settings, helpers) {
+const TAKEALOT_API = "https://api.takealot.com/rest/v-1-10-0/searches/products,filters,facets,sort_options,breadcrumbs,slots_audience,context,seo";
+
+function isTakealotUrl(url) {
+  try { return /(^|\.)takealot\.(com|co\.za)$/i.test(new URL(url).hostname); }
+  catch { return false; }
+}
+
+/* /all-electronics -> "electronics", /all-home-and-living -> "home and living" */
+function takealotQuery(url) {
+  try {
+    const u = new URL(url);
+    const seg = (u.pathname.split("/").filter(Boolean).pop() || "")
+      .replace(/^all-/, "").replace(/-/g, " ").trim();
+    return seg || (u.searchParams.get("q") || "").trim();
+  } catch { return ""; }
+}
+
+async function fetchTakealotProducts(query, limit, delayMs) {
+  const out = [];
+  let after = null;
+  while (out.length < limit) {
+    const params = new URLSearchParams({ qsearch: query, rows: "36" });
+    if (after) params.set("after", after);
+    const res = await fetch(`${TAKEALOT_API}?${params}`, {
+      headers: { "User-Agent": BROWSER_UA, "Accept": "application/json" },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    const section = d.sections && d.sections.products;
+    const results = (section && section.results) || [];
+    for (const item of results) {
+      const pv = item.product_views || {};
+      const core = pv.core || {};
+      const bb = pv.buybox_summary || {};
+      const price = bb.listing_price ?? (Array.isArray(bb.prices) ? bb.prices[0] : null);
+      if (!core.title || price == null || isNaN(Number(price))) continue;
+      const image = String((pv.gallery && pv.gallery.images && pv.gallery.images[0]) || "").replace("{size}", "l");
+      out.push({
+        name: core.title,
+        price: Number(price),
+        url: core.slug && core.id ? `https://www.takealot.com/${core.slug}/PLID${core.id}` : "",
+        image,
+        category: query,
+        description: core.subtitle || "",
+        rating: core.star_rating || 0,
+        reviews: core.reviews || 0,
+      });
+      if (out.length >= limit) break;
+    }
+    after = section && section.paging && section.paging.next_is_after;
+    if (!after || !results.length) break;
+    if (delayMs) await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return out;
+}
+
+/**
+ * Run a crawl. db = store object, plugin = db.plugins["takealot-crawler"], helpers = {uid, now, save}.
+ */
+async function runCrawler(db, plugin, helpers) {
   const { uid, now, save } = helpers;
   if (!db.plugins) db.plugins = {};
-  if (!db.plugins.crawler) db.plugins.crawler = { settings: DEFAULT_SETTINGS, state: freshState() };
-  const plugin = db.plugins.crawler;
+  if (!plugin) plugin = db.plugins["takealot-crawler"] = { settings: DEFAULT_SETTINGS, state: freshState() };
+  const settings = plugin.settings || DEFAULT_SETTINGS;
   const state = plugin.state = freshState();
   state.running = true;
   state.startedAt = now();
@@ -239,9 +337,16 @@ async function runCrawler(db, settings, helpers) {
   for (const url of urls) {
     if (imported >= settings.maxProducts) break;
     try {
-      log(`Fetching ${url}`);
-      const html = await fetchPage(url, settings.requestDelayMs);
-      const products = parseProducts(html, url);
+      let products;
+      if (isTakealotUrl(url)) {
+        const query = takealotQuery(url);
+        log(`Searching takealot API for "${query}" (${url})`);
+        products = await fetchTakealotProducts(query, settings.maxProducts - imported, settings.requestDelayMs);
+      } else {
+        log(`Fetching ${url}`);
+        const html = await fetchPage(url, settings.requestDelayMs);
+        products = parseProducts(html, url);
+      }
       log(`  → ${products.length} candidates found`);
 
       for (const raw of products) {
@@ -267,8 +372,8 @@ async function runCrawler(db, settings, helpers) {
           sourceCurrency: settings.currency?.from || "ZAR",
           image: settings.importImages ? raw.image : "",
           description: String(raw.description || "").slice(0, 500),
-          rating: 0,
-          reviews: 0,
+          rating: raw.rating ?? 0,
+          reviews: raw.reviews ?? 0,
         };
         db.products.push(product);
         if (raw.url) seen.add(raw.url);

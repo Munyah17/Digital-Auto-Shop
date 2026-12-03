@@ -165,13 +165,13 @@ function syncHeading() {
   if (!entry) {
     title.textContent = "Shop All";
     sub.textContent = "Browse our full catalogue — phones, gadgets, vehicle parts and laptops.";
-    document.title = "Shop All Products — Digital Auto Shop";
+    document.title = "Shop All Products — Visio Tech";
     return;
   }
   const count = ALL_PRODUCTS.filter((p) => p.section === CAT_MAP[state.category]).length;
   title.textContent = entry[1].label;
   sub.textContent = `Showing ${entry[1].label.toLowerCase()} only — ${count} products available.`;
-  document.title = `${entry[1].label} — Digital Auto Shop`;
+  document.title = `${entry[1].label} — Visio Tech`;
 }
 
 function markNav() {

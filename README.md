@@ -1,4 +1,4 @@
-# Digital Auto Shop
+# Visio Tech
 
 Multi-vendor marketplace frontend + backend for phones, gadgets, vehicle parts and laptops (Zimbabwe).
 

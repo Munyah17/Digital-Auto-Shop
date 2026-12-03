@@ -1,4 +1,4 @@
-/* Digital Auto Shop — homepage logic */
+/* Visio Tech — homepage logic */
 
 /* ================= Hero slider ================= */
 /* Slides are managed via admin.html and persisted in localStorage.

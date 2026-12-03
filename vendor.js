@@ -44,18 +44,8 @@ async function enterDashboard(id) {
 }
 
 async function initLogin() {
-  try {
-    const vendors = await api("/vendors");
-    $("vendorSelect").innerHTML =
-      `<option value="">Select your shop…</option>` +
-      vendors.map((v) => `<option value="${v.id}">${v.name} — ${v.location || ""}</option>`).join("");
-  } catch {
-    $("vendorSelect").innerHTML = `<option value="">API offline — start backend/server.js</option>`;
-  }
-
   const saved = localStorage.getItem(LS_VENDOR);
   const token = localStorage.getItem(LS_TOKEN);
-  if (saved) $("vendorSelect").value = saved;
   if (saved && token) {
     try { await enterDashboard(saved); return; }
     catch { localStorage.removeItem(LS_VENDOR); localStorage.removeItem(LS_TOKEN); }
@@ -63,15 +53,16 @@ async function initLogin() {
 }
 
 $("loginBtn").addEventListener("click", async () => {
-  const id = $("vendorSelect").value;
+  const username = $("vendorUser").value.trim();
   const password = $("vendorPass").value;
-  if (!id) { showToast("Select your shop"); return; }
-  if (!password) { showToast("Enter portal password"); return; }
+  if (!username) { showToast("Enter your username"); return; }
+  if (!password) { showToast("Enter your password"); return; }
   try {
-    const data = await api("/auth/login", { method: "POST", body: { role: "vendor", vendorId: id, password } });
+    const data = await api("/auth/login", { method: "POST", body: { role: "vendor", username, password } });
+    localStorage.setItem(LS_VENDOR, data.vendorId);
     localStorage.setItem(LS_TOKEN, data.token);
     $("vendorPass").value = "";
-    await enterDashboard(id);
+    await enterDashboard(data.vendorId);
   } catch (err) { showToast(err.message); }
 });
 
@@ -82,18 +73,19 @@ $("registerToggle").addEventListener("click", (e) => {
 
 $("regBtn").addEventListener("click", async () => {
   try {
-    const v = await api("/vendors", {
+    await api("/vendors", {
       method: "POST",
-      body: { name: $("regName").value, phone: $("regPhone").value, location: $("regLocation").value },
+      body: {
+        name: $("regName").value,
+        username: $("regUser").value,
+        password: $("regPass").value,
+        phone: $("regPhone").value,
+        location: $("regLocation").value,
+      },
     });
-    const opt = document.createElement("option");
-    opt.value = v.id;
-    opt.textContent = `${v.name} — ${v.location || ""}`;
-    $("vendorSelect").appendChild(opt);
-    $("vendorSelect").value = v.id;
     $("registerForm").classList.add("hidden");
-    $("regName").value = $("regPhone").value = $("regLocation").value = "";
-    showToast("Account created — enter portal password to sign in");
+    $("regName").value = $("regUser").value = $("regPass").value = $("regPhone").value = $("regLocation").value = "";
+    showToast("Account created — sign in with your username and password");
   } catch (err) { showToast(err.message); }
 });
 

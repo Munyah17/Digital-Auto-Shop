@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>Admin Portal — Digital Auto Shop</title>
+  <title>Admin Portal — Visio Tech</title>
   <meta name="description" content="Super admin — orders, customers, vendors, plugins and homepage slides."/>
   <link href="cooladmin/css/font-face.css" rel="stylesheet" media="all"/>
   <link rel="preconnect" href="https://rsms.me/"/>
@@ -15,7 +15,7 @@
   <link href="cooladmin/css/app.css" rel="stylesheet" media="all"/>
   <link href="admin.css" rel="stylesheet" media="all"/>
 </head>
-<body class="app">
+<body class="app adm-guest">
 <a class="visually-hidden-focusable skip-link" href="#main-content">Skip to main content</a>
 <div class="page-wrapper">
 
@@ -24,7 +24,7 @@
     <div class="header-mobile__bar">
       <div class="container-fluid">
         <div class="header-mobile-inner">
-          <a class="logo" href="index.html"><span class="logo-mark" aria-hidden="true">D</span><span class="logo-text">Auto Shop</span></a>
+          <a class="logo" href="index.html"><span class="logo-mark" aria-hidden="true">V</span><span class="logo-text">Visio Tech</span></a>
           <button class="hamburger hamburger--slider" type="button" aria-label="Toggle navigation"><span class="hamburger-box"><span class="hamburger-inner"></span></span></button>
         </div>
       </div>
@@ -36,10 +36,15 @@
           <li><a href="#" data-tab-link="orders"><i class="fa-solid fa-bag-shopping"></i>Orders</a></li>
           <li><a href="#" data-tab-link="customers"><i class="fa-solid fa-users"></i>Customers</a></li>
           <li><a href="#" data-tab-link="vendors"><i class="fa-solid fa-shop"></i>Vendors</a></li>
+          <li><a href="#" data-tab-link="products"><i class="fa-solid fa-box"></i>Products</a></li>
+          <li><a href="#" data-tab-link="payouts"><i class="fa-solid fa-money-bill-transfer"></i>Payouts</a></li>
           <li><a href="#" data-tab-link="slides"><i class="fa-solid fa-images"></i>Hero Slides</a></li>
           <li><a href="#" data-tab-link="plugins"><i class="fa-solid fa-puzzle-piece"></i>Plugins</a></li>
           <li><a href="#" data-tab-link="mail"><i class="fa-solid fa-envelope"></i>Mailbox</a></li>
+          <li><a href="#" data-tab-link="settings"><i class="fa-solid fa-gear"></i>Settings</a></li>
           <li><a href="index.html"><i class="fa-solid fa-store"></i>Back to Shop</a></li>
+          <li><a href="vendor.html"><i class="fa-solid fa-grid-2"></i>Vendor Portal</a></li>
+          <li><a href="dashboard.html"><i class="fa-solid fa-user"></i>Customer Account</a></li>
           <li><a href="#" id="mobileLogout"><i class="fa-solid fa-power-off"></i>Logout</a></li>
         </ul>
       </div>
@@ -49,7 +54,7 @@
   <!-- Sidebar -->
   <aside class="menu-sidebar" id="main-sidebar">
     <div class="logo">
-      <a class="logo-link" href="index.html" aria-label="Digital Auto Shop"><span class="logo-mark" aria-hidden="true">D</span><span class="logo-text">Auto Shop</span></a>
+      <a class="logo-link" href="index.html" aria-label="Visio Tech"><span class="logo-mark" aria-hidden="true">V</span><span class="logo-text">Visio Tech</span></a>
       <button class="sidebar-close js-sidebar-toggle" type="button" aria-label="Close navigation"><i class="fa-solid fa-xmark" aria-hidden="true"></i></button>
     </div>
     <div class="menu-sidebar__content js-scrollbar1">
@@ -59,9 +64,12 @@
           <li><a href="#" data-tab-link="orders"><i class="fa-solid fa-bag-shopping"></i>Orders</a></li>
           <li><a href="#" data-tab-link="customers"><i class="fa-solid fa-users"></i>Customers</a></li>
           <li><a href="#" data-tab-link="vendors"><i class="fa-solid fa-shop"></i>Vendors</a></li>
+          <li><a href="#" data-tab-link="products"><i class="fa-solid fa-box"></i>Products</a></li>
+          <li><a href="#" data-tab-link="payouts"><i class="fa-solid fa-money-bill-transfer"></i>Payouts</a></li>
           <li><a href="#" data-tab-link="slides"><i class="fa-solid fa-images"></i>Hero Slides</a></li>
           <li><a href="#" data-tab-link="plugins"><i class="fa-solid fa-puzzle-piece"></i>Plugins</a></li>
           <li><a href="#" data-tab-link="mail"><i class="fa-solid fa-envelope"></i>Mailbox</a></li>
+          <li><a href="#" data-tab-link="settings"><i class="fa-solid fa-gear"></i>Settings</a></li>
           <li><a href="index.html"><i class="fa-solid fa-store"></i>Back to Shop</a></li>
           <li><a href="vendor.html"><i class="fa-solid fa-grid-2"></i>Vendor Portal</a></li>
           <li><a href="dashboard.html"><i class="fa-solid fa-user"></i>Customer Account</a></li>
@@ -129,16 +137,41 @@
               <button class="portal-tab" type="button" data-tab="orders">Orders</button>
               <button class="portal-tab" type="button" data-tab="customers">Customers</button>
               <button class="portal-tab" type="button" data-tab="vendors">Vendors</button>
+              <button class="portal-tab" type="button" data-tab="products">Products</button>
+              <button class="portal-tab" type="button" data-tab="payouts">Payouts</button>
               <button class="portal-tab" type="button" data-tab="slides">Hero slides</button>
               <button class="portal-tab" type="button" data-tab="plugins">Plugins</button>
               <button class="portal-tab" type="button" data-tab="mail">Mailbox</button>
+              <button class="portal-tab" type="button" data-tab="settings">Settings</button>
             </div>
             <div data-panel="overview">
               <div class="portal-stats" id="overviewStats"></div>
+              <div id="overviewExtra" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-top:16px"></div>
             </div>
-            <div data-panel="orders" class="hidden" id="adminOrders"></div>
+            <div data-panel="orders" class="hidden">
+              <div class="order-actions" style="margin-bottom:12px">
+                <select id="orderStatusFilter" style="flex:0 0 auto;min-width:180px;padding:8px 10px;border:1px solid var(--adm-line);border-radius:9px;background:#fff;color:var(--adm-ink)">
+                  <option value="all">All statuses</option>
+                  <option value="pending_payment">Waiting for payment</option>
+                  <option value="awaiting_pickup_payment">Waiting for pickup payment</option>
+                  <option value="paid_escrow">Payment received</option>
+                  <option value="dispatched">Dispatched</option>
+                  <option value="delivered">Delivered</option>
+                  <option value="pickup_confirmed">Pickup confirmed</option>
+                  <option value="completed">Completed</option>
+                  <option value="payout_released">Payout released</option>
+                  <option value="cancelled">Cancelled</option>
+                </select>
+                <input id="orderSearch" type="search" placeholder="Search orders (id, buyer, phone, ref)…" style="flex:1;min-width:200px;padding:8px 10px;border:1px solid var(--adm-line);border-radius:9px;background:#fff;color:var(--adm-ink)"/>
+                <button class="btn btn-line" type="button" id="exportOrders">Export CSV</button>
+              </div>
+              <div id="adminOrders"></div>
+            </div>
             <div data-panel="customers" class="hidden" id="adminCustomers"></div>
             <div data-panel="vendors" class="hidden" id="adminVendors"></div>
+            <div data-panel="products" class="hidden" id="adminProducts"></div>
+            <div data-panel="payouts" class="hidden" id="adminPayouts"></div>
+            <div data-panel="settings" class="hidden" id="adminSettings"></div>
             <div data-panel="slides" class="hidden">
               <div class="admin-head">
                 <h1>Hero slides</h1>
